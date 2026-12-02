@@ -899,10 +899,18 @@ async function runOCR(imageSource) {
     } else if (detectedLines.length > 0) {
       matchedBox.innerHTML = `
         <div class="font-bold text-sky-800">
-          인식된 약품명 후보: ${detectedLines.map(l => escapeHtml(l)).join(", ")}
+          인식된 약품명 후보 (내장 DB 미등록 약품):
         </div>
-        <p class="text-xs text-slate-600 mt-1">
-          내장 다빈도 DB에 직접 등록되지 않은 약품입니다. 아래 버튼을 누르시면 성분 분석 및 의약품안전나라·드럭인포 조회로 연결합니다.
+        <div class="mt-2 flex flex-wrap gap-2">
+          ${detectedLines.map((line, idx) => `
+            <button type="button" onclick="analyzeDetectedDrugLine(${idx})"
+              class="px-3 py-1.5 rounded-lg bg-white border border-sky-300 hover:bg-sky-100 text-sky-900 text-xs font-bold shadow-sm transition">
+              ${escapeHtml(line)}
+            </button>
+          `).join("")}
+        </div>
+        <p class="text-xs text-slate-600 mt-2">
+          위 약품명을 클릭하거나 아래 버튼을 누르시면 성분·계열 분석 및 의약품안전나라·드럭인포 조회로 연결합니다. (글자가 잘못 인식되었다면 위 입력창에서 수정 후 누르세요)
         </p>
       `;
     } else {
@@ -937,6 +945,15 @@ function openMatchedOcrMedicine(medId) {
   const med = getMedicineById(medId);
   if (med) {
     selectMedicine(med, true, AppState.ocrMatchedMedicines);
+  }
+}
+
+function analyzeDetectedDrugLine(idx) {
+  const line = (AppState.ocrDetectedDrugLines || [])[idx];
+  const text = (document.getElementById("ocr-extracted-text").value || AppState.ocrRawText || "").trim();
+  if (line) {
+    AppState.activeMultiMedicines = [];
+    analyzeDrugQuery(line, text);
   }
 }
 

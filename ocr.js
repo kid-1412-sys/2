@@ -1,7 +1,7 @@
 /**
  * 모두의 약설명 - OCR 엔진
  * 한국어 + 영어 인식
- * 클래스 이름 충돌 방지, 초기화 중복 방지, 다중 의약품 및 오타 보정 매칭 지원
+ * 다중 의약품 매칭, 오타 보정(오매칭 방지 가드 포함), 미등록 약품명 추출 지원
  */
 
 class OCREngineClass {
@@ -89,7 +89,7 @@ class OCREngineClass {
     return image;
   }
 
-  // 이미지 전처리 (해상도 보정 + 그레이스케일 + 대비 향상)
+  // 이미지 전처리 (해상도 보정 + 그레이스케일 + 자동 명암 대비 향상)
   async preprocessImage(source) {
     const image = await this.loadImage(source);
 
@@ -135,16 +135,29 @@ class OCREngineClass {
     );
 
     const pixels = imageData.data;
+    const grays = new Uint8Array(pixels.length / 4);
 
-    for (let i = 0; i < pixels.length; i += 4) {
-      const gray =
+    let minG = 255;
+    let maxG = 0;
+
+    for (let i = 0, j = 0; i < pixels.length; i += 4, j++) {
+      const gray = Math.round(
         0.299 * pixels[i] +
         0.587 * pixels[i + 1] +
-        0.114 * pixels[i + 2];
+        0.114 * pixels[i + 2]
+      );
+      grays[j] = gray;
+      if (gray < minG) minG = gray;
+      if (gray > maxG) maxG = gray;
+    }
 
+    const range = Math.max(1, maxG - minG);
+
+    for (let i = 0, j = 0; i < pixels.length; i += 4, j++) {
+      const normalized = ((grays[j] - minG) / range) * 255;
       const value = Math.max(
         0,
-        Math.min(255, (gray - 128) * 1.3 + 128)
+        Math.min(255, Math.round((normalized - 128) * 1.3 + 128))
       );
 
       pixels[i] = value;
@@ -240,7 +253,8 @@ class OCREngineClass {
   }
 
   /**
-   * 의약품 데이터베이스와 비교 (정확 매칭 + OCR 오타 유사도 보정)
+   * 의약품 데이터베이스와 비교 (정확 매칭 + 엄격한 오타 보정 매칭)
+   * 숫자·단위(500, mg)·제형명(연고, 시럽, 정)만으로 타이레놀 등이 오매칭되는 현상 방지
    */
   extractMedicineCandidates(text) {
     if (!text || typeof MEDICINE_DATABASE === "undefined") {
@@ -259,7 +273,7 @@ class OCREngineClass {
       return exactMatches;
     }
 
-    // 2단계: OCR 오타로 완전 일치하지 않는 경우, 줄/토큰별 유사도 기반 보정 매칭
+    // 2단계: OCR 오타로 완전 일치하지 않는 경우, 핵심 약품명 토큰에 대해서만 엄격한 유사도 보정 매칭
     const lines = cleanedText
       .split(/[\r\n,;]+/)
       .map(l => l.trim())
@@ -274,41 +288,61 @@ class OCREngineClass {
       typeof stripFormulationSuffix === "function"
         ? stripFormulationSuffix
         : (s) => s.split("(")[0].trim();
+    const isGenericStop =
+      typeof isNonDrugGenericToken === "function"
+        ? isNonDrugGenericToken
+        : (t) => !t || t.length < 2 || /^\d+(mg|g|ml|%)?$/i.test(t);
 
     for (const line of lines) {
-      // 번호/기호 제거 후 주요 토큰 추출
-      const cleanLine = line.replace(/^[0-9]+[.)\]]\s*/, "").trim();
-      const normLine = normFunc(cleanLine);
-      if (normLine.length < 2) continue;
+      // 번호/단위 제거 후 핵심 약품명 추출
+      const cleanLine = line
+        .replace(/^[0-9]+[.)\]]\s*/, "")
+        .replace(/\b\d+(?:\.\d+)?\s*(?:mg|g|ml|mcg|%)\b/gi, "")
+        .trim();
+
+      const strippedLineCore = normFunc(stripFunc(cleanLine));
+      const tokens = cleanLine
+        .split(/\s+/)
+        .map(tok => normFunc(stripFunc(tok)))
+        .filter(t => t.length >= 3 && !isGenericStop(t));
+
+      const targets = [strippedLineCore, ...tokens]
+        .filter((t, idx, arr) => t && t.length >= 3 && !isGenericStop(t) && arr.indexOf(t) === idx);
+
+      if (targets.length === 0) continue;
 
       let bestMed = null;
       let bestSim = 0;
 
       for (const medicine of MEDICINE_DATABASE) {
-        const candidates = [
-          medicine.itemName.split("(")[0],
+        const rawCandidates = [
           stripFunc(medicine.itemName),
-          ...(medicine.aliases || [])
+          ...(medicine.aliases || []).map(a => stripFunc(a))
         ];
 
-        for (const cand of candidates) {
+        for (const cand of rawCandidates) {
           const normCand = normFunc(cand);
-          if (normCand.length < 2) continue;
-
-          // 토큰 일부와 비교
-          const tokens = cleanLine.split(/\s+/).map(normFunc).filter(t => t.length >= 2);
-          const targets = [normLine, ...tokens];
+          if (normCand.length < 3 || isGenericStop(normCand)) continue;
 
           for (const target of targets) {
-            if (target.includes(normCand) || normCand.includes(target)) {
-              const sim = Math.min(target.length, normCand.length) >= 2 ? 0.92 : 0;
-              if (sim > bestSim) {
-                bestSim = sim;
+            if (target === normCand) {
+              if (0.98 > bestSim) {
+                bestSim = 0.98;
                 bestMed = medicine;
               }
-            } else {
+            } else if (target.includes(normCand) && normCand.length >= 3) {
+              if (0.90 > bestSim) {
+                bestSim = 0.90;
+                bestMed = medicine;
+              }
+            } else if (normCand.includes(target) && target.length >= Math.max(3, Math.ceil(normCand.length * 0.78))) {
+              if (0.85 > bestSim) {
+                bestSim = 0.85;
+                bestMed = medicine;
+              }
+            } else if (Math.abs(target.length - normCand.length) <= 2) {
               const sim = this.calcBigramSimilarity(target, normCand);
-              if (sim >= 0.68 && sim > bestSim) {
+              if (sim >= 0.78 && sim > bestSim) {
                 bestSim = sim;
                 bestMed = medicine;
               }
@@ -326,18 +360,24 @@ class OCREngineClass {
   }
 
   /**
-   * DB에 미등록된 약품이라도 처방전/약봉투 줄에서 의약품명 후보 텍스트를 추출
+   * DB에 미등록된 약품이라도 처방전/약봉투 줄에서 실제 의약품명 후보를 추출
    */
   extractDrugNameLines(text) {
     if (!text || typeof text !== "string") return [];
 
-    const ignorePattern = /처\s*방\s*전|환자\s*보관용|발행일자|교부일자|병원|의원|약국|의사|약사|조제|용법|용량|주의사항|의약품\s*명칭|설명서|확인하세요|주민등록|보험|총투약/i;
-    const drugHintPattern = /(정|캡슐|캡슬|서방정|장용정|시럽|현탁액|내복액|연고|크림|겔|패치|플라스타|점안액|트로키|과립|산|주|액|\d+\s*(mg|g|ml|밀리그람|밀리그램))/i;
+    const ignorePattern = /처\s*방\s*전|환자\s*보관용|발행일자|교부일자|조제일자|병원|의원|약국|의사|약사|조제|용법|용량|주의사항|의약품\s*명칭|설명서|확인하세요|주민등록|보험|총투약|복약지도|복약안내|보관방법|유효기간|제조번호|^\d+\s*일\s*\d+\s*회|식후\s*\d*분?\s*복용|식전\s*복용|취침\s*전\s*복용/i;
+    const drugHintPattern = /(?:[가-힣A-Za-z0-9]{2,})(?:정|캡슐|캡슬|서방정|장용정|구강붕해정|시럽|현탁액|내복액|연고|크림|겔|패치|플라스타|점안액|분무제|트로키|과립)(?:\s|\d|\(|$)|\d+(?:\.\d+)?\s*(?:mg|g|ml|mcg|밀리그람|밀리그램)/i;
 
     const lines = text
       .split(/\r?\n/)
       .map(line => line.replace(/^[0-9]+[.)\]]\s*/, "").trim())
-      .filter(line => line.length >= 2 && !ignorePattern.test(line));
+      .filter(line => {
+        if (line.length < 2) return false;
+        if (ignorePattern.test(line)) return false;
+        // 순수 용량·복용 횟수 줄 제외
+        if (/^(?:1회|1일|매\s*\d+시간|\d+정|\d+캡슐|\d+포)/.test(line)) return false;
+        return true;
+      });
 
     const prioritized = lines.filter(line => drugHintPattern.test(line));
     return prioritized.length > 0 ? prioritized : lines.slice(0, 3);

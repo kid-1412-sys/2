@@ -167,6 +167,7 @@ class AIService {
     const { medicineName, queryText, medicineObj, isCustomText = false } = input;
 
     // 1단계: RAG 검색 (식약처·드럭인포 기반 데이터베이스 및 실시간 공공 API 조회)
+    // 주의: 약품명·별칭·성분명만으로 정밀 매칭하며, 효능 문구('감기', '통증')로 엉뚱한 약물(예: 타이레놀)이 매칭되지 않도록 방지
     let contextMedicine = medicineObj || null;
 
     if (!contextMedicine && !isCustomText && medicineName) {
@@ -176,8 +177,8 @@ class AIService {
           contextMedicine = textMatches[0];
         }
       }
-      if (!contextMedicine && typeof searchMedicineDatabase === "function") {
-        const results = searchMedicineDatabase(medicineName);
+      if (!contextMedicine && typeof searchMedicineByNameOnly === "function") {
+        const results = searchMedicineByNameOnly(medicineName);
         if (results.length > 0) {
           contextMedicine = results[0];
         }
@@ -189,10 +190,16 @@ class AIService {
       contextMedicine = await this.fetchFromMfdsApi(medicineName);
     }
 
+    // 로컬 DB 및 식약처 API에서 찾지 못한 미등록 약품인 경우, 위키백과 의약품 개요 실시간 조회 시도 (API 키 불필요)
+    let wikiReference = null;
+    if (!contextMedicine && !isCustomText && medicineName) {
+      wikiReference = await this.fetchWikipediaDrugSummary(medicineName);
+    }
+
     // 2단계: 실제 Gemini API 키가 있는 경우 딥러닝 생성 수행
     if (this.hasApiKey()) {
       try {
-        const aiResult = await this.callGeminiAPI(medicineName, queryText, contextMedicine);
+        const aiResult = await this.callGeminiAPI(medicineName, queryText, contextMedicine, wikiReference);
         const labelPrefix = contextMedicine?.isLiveMfdsData
           ? `식약처 공공API + Google 딥러닝 (${this.modelName})`
           : `Google 딥러닝 모델 (${this.modelName}) 실시간 생성`;
@@ -206,7 +213,7 @@ class AIService {
         };
       } catch (err) {
         console.warn("Gemini API 호출 실패, 로컬 RAG 모드로 전환합니다:", err);
-        const fallback = this.generateLocalRAG(medicineName, queryText, contextMedicine, isCustomText);
+        const fallback = this.generateLocalRAG(medicineName, queryText, contextMedicine, isCustomText, wikiReference);
         return {
           sourceType: "LOCAL_FALLBACK_ON_ERROR",
           isLiveModel: false,
@@ -218,23 +225,81 @@ class AIService {
       }
     }
 
-    // 3단계: API 키가 없는 경우 - 정밀 로컬 RAG 및 성분·규칙 엔진 활용
-    const localResult = this.generateLocalRAG(medicineName, queryText, contextMedicine, isCustomText);
+    // 3단계: API 키가 없는 경우 - 정밀 로컬 RAG 및 성분·규칙·실시간 백과 엔진 활용
+    const localResult = this.generateLocalRAG(medicineName, queryText, contextMedicine, isCustomText, wikiReference);
     return {
-      sourceType: contextMedicine?.isLiveMfdsData ? "MFDS_LIVE_LOCAL" : "LOCAL_RAG_FREE",
-      isLiveModel: Boolean(contextMedicine?.isLiveMfdsData),
+      sourceType: contextMedicine?.isLiveMfdsData ? "MFDS_LIVE_LOCAL" : (wikiReference ? "WIKI_PLUS_LOCAL_RAG" : "LOCAL_RAG_FREE"),
+      isLiveModel: Boolean(contextMedicine?.isLiveMfdsData || wikiReference),
       modelLabel: contextMedicine?.isLiveMfdsData
         ? "식약처 e약은요 공식 API 실시간 연동"
-        : "로컬 RAG 공식 지식베이스 기반 설명 (Gemini API 키 미등록)",
+        : (wikiReference
+            ? "실시간 의약품 백과 + 로컬 RAG 성분 분석"
+            : "로컬 RAG 공식 지식베이스 기반 설명 (Gemini API 키 미등록)"),
       medicine: contextMedicine,
       ...localResult
     };
   }
 
   /**
+   * 한국어 위키백과 REST/MediaWiki CORS API를 통한 미등록 약물 개요 실시간 조회 (API 키 불필요)
+   */
+  async fetchWikipediaDrugSummary(drugName) {
+    if (!drugName || typeof drugName !== "string") return null;
+
+    const cleanCore =
+      typeof stripFormulationSuffix === "function"
+        ? stripFormulationSuffix(drugName).replace(/\(.*?\)/g, "").trim()
+        : drugName.split("(")[0].trim();
+
+    if (!cleanCore || cleanCore.length < 2) return null;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+
+    try {
+      const searchUrl =
+        `https://ko.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanCore)}` +
+        `&srlimit=3&format=json&origin=*`;
+      const res = await fetch(searchUrl, { signal: controller.signal });
+      if (!res.ok) return null;
+
+      const data = await res.json();
+      const hits = data?.query?.search;
+      if (!Array.isArray(hits) || hits.length === 0) return null;
+
+      const medRegex = /의약품|약물|치료제|항생제|진통제|소염제|항히스타민|억제제|차단제|연고|시럽|정제|캡슐|성분|투여|복용|약학|질환/;
+      const matchedHit = hits.find(h =>
+        medRegex.test(h.snippet || "") ||
+        (h.title && cleanCore.includes(h.title)) ||
+        (h.title && h.title.includes(cleanCore))
+      );
+      if (!matchedHit) return null;
+
+      const summaryUrl =
+        `https://ko.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(matchedHit.title)}`;
+      const sumRes = await fetch(summaryUrl, { signal: controller.signal });
+      if (!sumRes.ok) return null;
+
+      const sumData = await sumRes.json();
+      const extract = (sumData?.extract || "").trim();
+      if (!extract || !medRegex.test(extract)) return null;
+
+      return {
+        title: sumData.title || matchedHit.title,
+        extract,
+        url: sumData?.content_urls?.desktop?.page || `https://ko.wikipedia.org/wiki/${encodeURIComponent(matchedHit.title)}`
+      };
+    } catch (_err) {
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  /**
    * Google Gemini API 실시간 호출 (유효 모델 자동 폴백 포함)
    */
-  async callGeminiAPI(medicineName, queryText, contextMedicine) {
+  async callGeminiAPI(medicineName, queryText, contextMedicine, wikiReference = null) {
     // RAG 컨텍스트 준비
     let ragContext = "";
     if (contextMedicine) {
@@ -247,6 +312,12 @@ class AIService {
 - 사용상 주의사항: ${contextMedicine.officialDoc.precautions}
 - 약물 상호작용: ${contextMedicine.officialDoc.interactions}
 - 공식 출처: ${contextMedicine.sources?.eYak || ""}
+`;
+    } else if (wikiReference) {
+      ragContext = `
+[참고 의학 백과 개요]
+- 항목명: ${wikiReference.title}
+- 요약: ${wikiReference.extract}
 `;
     }
 
@@ -354,9 +425,9 @@ ${ragContext}
 
   /**
    * 로컬 RAG 및 규칙 기반 쉬운 설명 생성 (API 키가 없거나 통신 실패 시)
-   * 원문 보존 + 실제 식약처 e약은요 데이터 + 성분 지식베이스 + 전문용어 사전 결합
+   * 원문 보존 + 실제 식약처 e약은요 데이터 + 성분/접미사 지식베이스 + 실시간 백과 결합
    */
-  generateLocalRAG(medicineName, queryText, contextMedicine, isCustomText = false) {
+  generateLocalRAG(medicineName, queryText, contextMedicine, isCustomText = false, wikiReference = null) {
     if (contextMedicine) {
       const easy = contextMedicine.easyExplanation;
       const official = contextMedicine.officialDoc;
@@ -389,18 +460,52 @@ ${ragContext}
 
     const cleanName = (medicineName || "").trim();
     const textToProcess = (queryText || cleanName || "").trim();
-    const foundTerms = this.extractDictionaryTerms(textToProcess);
+    const foundTerms = this.extractDictionaryTerms(
+      `${textToProcess} ${wikiReference ? wikiReference.extract : ""}`
+    );
 
-    // 성분/약효군 지식베이스 매칭 시도
+    // 성분/약효군 지식베이스 및 INN 접미사 추론 매칭 시도
     const ingredientGuide =
       typeof findIngredientGuide === "function"
-        ? findIngredientGuide(`${cleanName} ${textToProcess}`)
+        ? findIngredientGuide(`${cleanName} ${wikiReference ? wikiReference.extract : ""}`)
         : null;
 
+    const searchKeyword =
+      typeof stripFormulationSuffix === "function" && cleanName
+        ? (stripFormulationSuffix(cleanName) || cleanName)
+        : cleanName;
+
     const externalSources =
-      typeof buildDrugSources === "function" && cleanName
-        ? buildDrugSources(cleanName)
+      typeof buildDrugSources === "function" && searchKeyword
+        ? buildDrugSources(searchKeyword)
         : null;
+
+    if (wikiReference) {
+      const sentences = wikiReference.extract
+        .split(/(?<=[.!?])\s+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      const effects = [
+        ...sentences.slice(0, 2),
+        ...(ingredientGuide ? ingredientGuide.keyPoints.slice(0, 2) : [])
+      ];
+
+      return {
+        summary: `'${cleanName || wikiReference.title}'에 대한 실시간 참고 정보입니다. ${sentences[0] || ""}`,
+        keyEffects: effects.length > 0 ? effects : [wikiReference.extract],
+        safeDosage: ingredientGuide
+          ? ingredientGuide.safeDosage
+          : "정확한 1회 복용량과 시간은 제품 설명서, 약봉투 복약지도 또는 의약품안전나라·드럭인포 원문을 꼭 확인하세요.",
+        warnings: [
+          ingredientGuide
+            ? ingredientGuide.warning
+            : "🚨 안내: 온라인 의약 백과 및 성분 정보를 참고한 요약입니다. 정확한 허가사항과 복용법은 아래 의약품안전나라·드럭인포에서 확인하시기 바랍니다."
+        ],
+        termsExplained: foundTerms.slice(0, 8),
+        externalSources
+      };
+    }
 
     if (ingredientGuide) {
       return {
